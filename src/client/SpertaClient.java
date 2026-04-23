@@ -45,14 +45,14 @@ public class SpertaClient {
         }
 
         ClientConnection connection = new ClientConnection(
-            host, 
-            port,
-            truststorePath,
-            truststorePassword,
-            keystorePath,
-            keystorePassword
+                host,
+                port,
+                truststorePath,
+                truststorePassword,
+                keystorePath,
+                keystorePassword
         );
-        
+
         Scanner scanner = new Scanner(System.in);
 
         try {
@@ -92,7 +92,10 @@ public class SpertaClient {
 
                 if ("OK_NEW_USER".equals(authResponse)) {
                     System.out.println("OK-NEW-USER");
-                    byte[] certificateBytes = CertificateUtils.exportCertificateBytes(keystorePath, keystorePassword);
+                    byte[] certificateBytes = CertificateUtils.exportCertificateBytes(
+                            keystorePath,
+                            keystorePassword
+                    );
 
                     connection.sendCertificate(certificateBytes);
                     break;
@@ -121,9 +124,11 @@ public class SpertaClient {
                 }
 
                 String upper = commandLine.toUpperCase();
-
                 String response;
-                if (upper.startsWith("RT ") || upper.startsWith("RH ")) {
+
+                if (upper.startsWith("EC ")) {
+                    response = connection.handleSecureEc(commandLine, userId);
+                } else if (upper.startsWith("RT ") || upper.startsWith("RH ")) {
                     response = connection.sendFileCommand(commandLine, Constants.REPORTS_DIR);
                 } else {
                     response = connection.sendCommand(commandLine);
@@ -140,6 +145,7 @@ public class SpertaClient {
             System.out.println("Erro ao ligar ao servidor: " + e.getMessage());
         } finally {
             connection.close();
+            scanner.close();
         }
     }
 }

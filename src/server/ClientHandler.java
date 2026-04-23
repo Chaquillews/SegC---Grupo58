@@ -1,6 +1,7 @@
 package server;
 
 import common.CommandParser;
+import common.EncryptedPayload;
 import common.ResponseCode;
 import service.AttestationService;
 import service.AuthService;
@@ -9,12 +10,15 @@ import service.HouseService;
 import service.PermissionService;
 import service.ReportResult;
 import service.ReportService;
+import service.SectionKeyService;
+import service.SecureCommandService;
 
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.net.Socket;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.LocalDateTime;
 
 public class ClientHandler implements Runnable {
 
@@ -25,8 +29,20 @@ public class ClientHandler implements Runnable {
     private final DeviceService deviceService;
     private final PermissionService permissionService;
     private final ReportService reportService;
+    private final SectionKeyService sectionKeyService;
+    private final SecureCommandService secureCommandService;
 
-    public ClientHandler(Socket clientSocket, AttestationService attestationService, AuthService authService, HouseService houseService, DeviceService deviceService, PermissionService permissionService, ReportService reportService) {
+    public ClientHandler(
+            Socket clientSocket,
+            AttestationService attestationService,
+            AuthService authService,
+            HouseService houseService,
+            DeviceService deviceService,
+            PermissionService permissionService,
+            ReportService reportService,
+            SectionKeyService sectionKeyService,
+            SecureCommandService secureCommandService
+    ) {
         this.clientSocket = clientSocket;
         this.attestationService = attestationService;
         this.authService = authService;
@@ -34,22 +50,24 @@ public class ClientHandler implements Runnable {
         this.deviceService = deviceService;
         this.permissionService = permissionService;
         this.reportService = reportService;
+        this.sectionKeyService = sectionKeyService;
+        this.secureCommandService = secureCommandService;
     }
 
     @Override
     public void run() {
         try (
-            Socket socket = clientSocket;
-            DataInputStream in = new DataInputStream(socket.getInputStream());
-            DataOutputStream out = new DataOutputStream(socket.getOutputStream())
+                Socket socket = clientSocket;
+                DataInputStream in = new DataInputStream(socket.getInputStream());
+                DataOutputStream out = new DataOutputStream(socket.getOutputStream())
         ) {
             long nonce = attestationService.generateNonce();
             out.writeLong(nonce);
             out.flush();
 
-            String receivedHasshBase64 = in.readUTF();
+            String receivedHashBase64 = in.readUTF();
 
-            ResponseCode attestationResult = attestationService.attestClient(nonce, receivedHasshBase64);
+            ResponseCode attestationResult = attestationService.attestClient(nonce, receivedHashBase64);
             out.writeUTF(attestationResult.name());
             out.flush();
 
@@ -61,6 +79,7 @@ public class ClientHandler implements Runnable {
             }
 
             String authenticatedUserId = null;
+
             while (true) {
                 String userId = in.readUTF();
                 String password = in.readUTF();
@@ -70,6 +89,7 @@ public class ClientHandler implements Runnable {
                 out.flush();
 
                 System.out.println("Resultado da autenticação: " + authResult);
+
                 if (authResult == ResponseCode.OK_NEW_USER) {
                     int certLength = in.readInt();
                     byte[] certBytes = new byte[certLength];
@@ -102,6 +122,76 @@ public class ClientHandler implements Runnable {
                     break;
                 }
 
+                if ("SECURE_EC_INIT".equals(commandLine)) {
+                    String houseName = in.readUTF();
+                    String deviceId = in.readUTF();
+                    String userId = in.readUTF();
+
+                    ResponseCode validation = deviceService.validateSecureCommand(
+                            userId,
+                            houseName,
+                            deviceId
+                    );
+
+                    if (validation != ResponseCode.OK) {
+                        out.writeUTF(validation.name());
+                        out.flush();
+                        continue;
+                    }
+
+                    String section = deviceService.getDeviceSection(houseName, deviceId);
+
+                    byte[] encryptedSectionKey = sectionKeyService.getEncryptedSectionKey(
+                            houseName,
+                            section,
+                            userId
+                    );
+
+                    if (encryptedSectionKey == null) {
+                        out.writeUTF("SECTION_KEY_NOT_FOUND");
+                        out.flush();
+                        continue;
+                    }
+
+                    out.writeUTF("OK");
+                    out.writeInt(encryptedSectionKey.length);
+                    out.write(encryptedSectionKey);
+                    out.flush();
+
+                    String nextMessage = in.readUTF();
+
+                    if (!"SECURE_EC_DATA".equals(nextMessage)) {
+                        out.writeUTF("NOK");
+                        out.flush();
+                        continue;
+                    }
+
+                    String confirmedHouse = in.readUTF();
+                    String confirmedDevice = in.readUTF();
+
+                    int ivLength = in.readInt();
+                    byte[] iv = new byte[ivLength];
+                    in.readFully(iv);
+
+                    int cipherLength = in.readInt();
+                    byte[] ciphertext = new byte[cipherLength];
+                    in.readFully(ciphertext);
+
+                    EncryptedPayload payload = new EncryptedPayload(iv, ciphertext);
+                    String timestamp = LocalDateTime.now().toString();
+
+                    secureCommandService.storeEncryptedCommand(
+                            confirmedHouse,
+                            confirmedDevice,
+                            timestamp,
+                            payload
+                    );
+
+                    out.writeUTF("OK_SECURE_EC");
+                    out.flush();
+                    continue;
+                }
+
                 if (handleFileCommand(authenticatedUserId, commandLine, out)) {
                     continue;
                 }
@@ -117,13 +207,18 @@ public class ClientHandler implements Runnable {
         }
     }
 
-    private boolean handleFileCommand(String authenticatedUserId, String commandLine, DataOutputStream out) throws Exception {
+    private boolean handleFileCommand(
+            String authenticatedUserId,
+            String commandLine,
+            DataOutputStream out
+    ) throws Exception {
         String[] tokens = CommandParser.tokenize(commandLine);
         if (tokens.length == 0) {
             return false;
         }
 
         String command = tokens[0].toUpperCase();
+
         if ("RT".equals(command)) {
             if (tokens.length != 2) {
                 out.writeUTF("NOK");
@@ -209,23 +304,7 @@ public class ClientHandler implements Runnable {
                     return deviceService.registerDevice(authenticatedUserId, tokens[1], tokens[2]).name();
 
                 case "EC":
-                    if (tokens.length != 4) {
-                        return "NOK";
-                    }
-
-                    int value;
-                    try {
-                        value = Integer.parseInt(tokens[3]);
-                    } catch (NumberFormatException e) {
-                        return "NOK";
-                    }
-
-                    return deviceService.executeCommand(
-                            authenticatedUserId,
-                            tokens[1],
-                            tokens[2],
-                            value
-                    ).name();
+                    return "NOK";
 
                 default:
                     return "NOK";

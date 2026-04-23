@@ -1,7 +1,5 @@
 package server;
 
-import java.net.ServerSocket;
-import java.net.Socket;
 import java.nio.file.Files;
 import java.nio.file.Path;
 
@@ -17,13 +15,16 @@ import service.DeviceService;
 import service.HouseService;
 import service.PermissionService;
 import service.ReportService;
-import storage.DeviceLogRepository;
+import service.SectionKeyService;
+import service.SecureCommandService;
 import storage.DeviceRepository;
-import storage.DeviceStateRepository;
+import storage.EncryptedDeviceLogRepository;
+import storage.EncryptedDeviceStateRepository;
 import storage.FileLayout;
 import storage.HouseRepository;
 import storage.PermissionRepository;
 import storage.SectionCounterRepository;
+import storage.SectionKeyRepository;
 import storage.UserRepository;
 
 public class SpertaServer {
@@ -34,12 +35,12 @@ public class SpertaServer {
         String serverKeystorePassword;
 
         if (args.length == 3) {
-            cipherPassword =  args[0];
+            cipherPassword = args[0];
             serverKeystorePath = args[1];
             serverKeystorePassword = args[2];
         } else if (args.length == 4) {
             port = Integer.parseInt(args[0]);
-            cipherPassword =  args[1];
+            cipherPassword = args[1];
             serverKeystorePath = args[2];
             serverKeystorePassword = args[3];
         } else {
@@ -73,15 +74,11 @@ public class SpertaServer {
             HouseService houseService = new HouseService(houseRepository, sectionCounterRepository);
 
             DeviceRepository deviceRepository = new DeviceRepository();
-            DeviceStateRepository deviceStateRepository = new DeviceStateRepository();
-            DeviceLogRepository deviceLogRepository = new DeviceLogRepository();
 
             DeviceService deviceService = new DeviceService(
                     houseService,
                     deviceRepository,
-                    sectionCounterRepository,
-                    deviceStateRepository,
-                    deviceLogRepository
+                    sectionCounterRepository
             );
 
             PermissionRepository permissionRepository = new PermissionRepository();
@@ -92,6 +89,21 @@ public class SpertaServer {
             );
 
             ReportService reportService = new ReportService(houseService);
+
+            SectionKeyRepository sectionKeyRepository = new SectionKeyRepository();
+            SectionKeyService sectionKeyService = new SectionKeyService(sectionKeyRepository);
+
+            EncryptedDeviceStateRepository encryptedDeviceStateRepository =
+                    new EncryptedDeviceStateRepository();
+            EncryptedDeviceLogRepository encryptedDeviceLogRepository =
+                    new EncryptedDeviceLogRepository();
+
+            SecureCommandService secureCommandService = new SecureCommandService(
+                    houseService,
+                    deviceService,
+                    encryptedDeviceStateRepository,
+                    encryptedDeviceLogRepository
+            );
 
             SSLServerSocket serverSocket = TlsUtils.createServerSocket(
                     port,
@@ -113,12 +125,13 @@ public class SpertaServer {
                                 houseService,
                                 deviceService,
                                 permissionService,
-                                reportService
+                                reportService,
+                                sectionKeyService,
+                                secureCommandService
                         )
                 );
                 thread.start();
             }
-
 
         } catch (Exception e) {
             if (!(e instanceof IllegalStateException)) {
@@ -126,6 +139,4 @@ public class SpertaServer {
             }
         }
     }
-
 }
-
