@@ -17,15 +17,15 @@ O sistema permite:
 - consultar histórico de dispositivos
 - verificar integridade da aplicação cliente (attestation)
 - proteger ficheiros do servidor com cifragem
+- garantir confidencialidade dos comandos enviados
 
 ---------------------------------------------------------------------
 
 SEGURANÇA IMPLEMENTADA (FASE 2)
 
-O sistema implementa os seguintes mecanismos de segurança:
-
 TLS (SSL)
-A comunicação entre cliente e servidor é feita através de TLS.
+A comunicação entre cliente e servidor é feita através de TLS
+com autenticação baseada em certificados.
 
 Certificados digitais
 O servidor possui certificado digital próprio.
@@ -46,9 +46,10 @@ NOK-INTEGRITY
 
 Attestation da aplicação cliente
 O cliente prova ao servidor que está a executar a versão correta do programa.
+
 É utilizado:
 
-nonce + SHA-256(jar)
+SHA-256(nonce + jar)
 
 Cifragem de ficheiros do servidor
 Os ficheiros críticos são cifrados com:
@@ -64,6 +65,31 @@ data/pbe.salt
 Ficheiros protegidos por cifragem:
 - houses.txt
 - attestation.txt
+
+---------------------------------------------------------------------
+
+CONFIDENCIALIDADE DOS DADOS (FASE 2)
+
+O sistema implementa confidencialidade fim-a-fim para comandos EC.
+
+Cada secção (P, S, E, G, L, M) possui uma chave simétrica (AES).
+
+Funcionamento:
+
+1. CREATE
+   O owner gera uma chave AES por secção
+
+2. ADD
+   A chave da secção é cifrada com a public key do utilizador (RSA)
+
+3. EC
+   O valor enviado ao dispositivo é cifrado com AES
+
+4. RT / RH
+   O servidor envia dados cifrados
+   O cliente decifra localmente usando a sua chave privada
+
+O servidor nunca conhece os valores em claro.
 
 ---------------------------------------------------------------------
 
@@ -102,13 +128,16 @@ src/
  │   ├── DeviceService.java
  │   ├── HouseService.java
  │   ├── PermissionService.java
+ │   ├── SectionKeyService.java
+ │   ├── SecureCommandService.java
+ │   ├── SecureReportService.java
  │   └── ReportService.java
  │
  ├── storage/
- │   ├── DeviceLogRepository.java
  │   ├── DeviceRepository.java
- │   ├── DeviceStateRepository.java
- │   ├── FileLayout.java
+ │   ├── EncryptedDeviceStateRepository.java
+ │   ├── EncryptedDeviceLogRepository.java
+ │   ├── SectionKeyRepository.java
  │   ├── HouseRepository.java
  │   ├── PermissionRepository.java
  │   ├── SectionCounterRepository.java
@@ -121,6 +150,9 @@ src/
  │   └── User.java
  │
  └── common/
+     ├── AsymmetricCryptoUtil.java
+     ├── SymmetricCryptoUtil.java
+     ├── EncryptedPayload.java
      ├── CertificateUtils.java
      ├── CommandParser.java
      ├── Constants.java
@@ -143,16 +175,15 @@ Ficheiros utilizados:
 data/users.txt
 data/users.txt.hash
 
-data/houses.txt
+data/houses.txt (cifrado)
 data/houses.txt.hash
-
-data/device_state.txt
-data/device_state.txt.hash
 
 data/section_counters.txt
 data/section_counters.txt.hash
 
-data/attestation.txt
+data/device_state_secure.txt (cifrado)
+
+data/attestation.txt (cifrado)
 data/attestation.txt.hash
 
 data/pbe.salt
@@ -160,11 +191,14 @@ data/pbe.salt
 data/certs/
 certificados dos utilizadores
 
+data/keys/
+chaves de secção cifradas por utilizador
+
 data/logs/
-histórico de dispositivos
+histórico cifrado (.elog)
 
 data/reports/
-relatórios gerados
+relatórios decifrados no cliente
 
 ---------------------------------------------------------------------
 
@@ -243,10 +277,10 @@ AUTENTICAÇÃO
 Podem ocorrer três situações:
 
 OK-NEW-USER
-utilizador novo criado no servidor
+utilizador novo criado
 
 OK-USER
-utilizador autenticado com sucesso
+utilizador autenticado
 
 WRONG-PWD
 password incorreta
@@ -254,8 +288,6 @@ password incorreta
 ---------------------------------------------------------------------
 
 COMANDOS DISPONÍVEIS
-
-Após autenticação:
 
 CREATE <hm>
 ADD <user1> <hm> <s>
@@ -267,72 +299,13 @@ EXIT
 
 ---------------------------------------------------------------------
 
-CREATE <hm>
-
-Cria uma nova casa.
-O utilizador torna-se owner.
-
-Exemplo:
-
-CREATE Casa1
-
-Resposta:
-
-OK
-
-Se já existir:
-
-NOK
-
----------------------------------------------------------------------
-
-ADD <user> <hm> <s>
-
-Adiciona utilizador com permissão para secção.
-
-Exemplo:
-
-ADD bob Casa1 P
-
-Só o owner pode executar.
-
----------------------------------------------------------------------
-
-RD <hm> <s>
-
-Regista dispositivo numa secção.
-
-Exemplo:
-
-RD Casa1 P
-
-Dispositivos são numerados automaticamente:
-
-P1
-P2
-P3
-
----------------------------------------------------------------------
-
-EC <hm> <d> <valor>
-
-Envia valor ao dispositivo.
-
-Intervalo permitido:
-
-0 a 600
-
-Exemplo:
-
-EC Casa1 P1 45
-
----------------------------------------------------------------------
-
 RT <hm>
 
-Obtém último estado dos dispositivos da casa.
+Obtém último estado dos dispositivos.
 
-Gera:
+Os dados são enviados cifrados pelo servidor e decifrados no cliente.
+
+Gera no cliente:
 
 data/reports/RT_<user>_<house>.txt
 
@@ -342,96 +315,51 @@ RH <hm> <d>
 
 Obtém histórico do dispositivo.
 
-Gera:
+Os dados são enviados cifrados pelo servidor e decifrados no cliente.
 
-data/logs/<house>_<device>.csv
+Gera no cliente:
+
+data/reports/<house>_<device>.csv
 
 Formato:
 
 timestamp,value
-
-Exemplo:
-
-2026-03-20T10:30,45
-
----------------------------------------------------------------------
-
-EXIT
-
-Termina sessão.
-
-Resposta:
-
-BYE
 
 ---------------------------------------------------------------------
 
 CÓDIGOS DE RESPOSTA
 
 OK
-operação realizada com sucesso
-
 NOK
-erro genérico
-
 NOHM
-casa não existe
-
 NOD
-dispositivo não existe
-
 NOUSER
-utilizador não existe
-
 NOPERM
-sem permissão
-
 NODATA
-sem dados
-
 NOK-INTEGRITY
-ficheiro alterado ou password-cifra incorreta
-
----------------------------------------------------------------------
-
-ATTESTATION
-
-Antes da autenticação:
-
-o cliente envia prova de integridade do jar.
-
-O servidor verifica:
-
-SHA-256(nonce + jar)
-
-Resultado:
-
-ATTESTATION_OK
-ou
-ATTESTATION_FAILED
 
 ---------------------------------------------------------------------
 
 LIMITAÇÕES
 
-O sistema assume que:
-- os ficheiros de dados não são alterados manualmente
-- os certificados são válidos
-- os truststores estão corretamente configurados
-- o cliente executa o jar esperado pelo servidor
-
-Se a password-cifra estiver errada, o servidor não consegue ler os ficheiros protegidos.
+- Os ficheiros não devem ser alterados manualmente
+- Não existe revogação de chaves de secção
+- Certificados são geridos manualmente
+- Não existe rotação automática de chaves
 
 ---------------------------------------------------------------------
 
 AUTORES
+
 Grupo SegC-058
-Chaquil Lewis — 58812
-José Matusse — 56996
+
+Chaquil Lewis — 58812  
+José Matusse — 56996  
 
 ---------------------------------------------------------------------
 
 NOTAS
+
 Todos os dados são guardados automaticamente na pasta data/.
 
 O sistema suporta múltiplos clientes em simultâneo.
@@ -440,3 +368,5 @@ Os ficheiros críticos estão protegidos contra:
 - alteração manual
 - acesso não autorizado
 - execução de cliente adulterado
+
+O servidor nunca tem acesso aos valores em claro dos dispositivos.

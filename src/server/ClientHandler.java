@@ -12,6 +12,7 @@ import service.ReportResult;
 import service.ReportService;
 import service.SectionKeyService;
 import service.SecureCommandService;
+import service.SecureReportSevice;
 
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
@@ -31,6 +32,7 @@ public class ClientHandler implements Runnable {
     private final ReportService reportService;
     private final SectionKeyService sectionKeyService;
     private final SecureCommandService secureCommandService;
+    private final SecureReportSevice secureReportSevice;
 
     public ClientHandler(
             Socket clientSocket,
@@ -41,7 +43,8 @@ public class ClientHandler implements Runnable {
             PermissionService permissionService,
             ReportService reportService,
             SectionKeyService sectionKeyService,
-            SecureCommandService secureCommandService
+            SecureCommandService secureCommandService,
+            SecureReportSevice secureReportSevice
     ) {
         this.clientSocket = clientSocket;
         this.attestationService = attestationService;
@@ -52,14 +55,15 @@ public class ClientHandler implements Runnable {
         this.reportService = reportService;
         this.sectionKeyService = sectionKeyService;
         this.secureCommandService = secureCommandService;
+        this.secureReportSevice = secureReportSevice;
     }
 
     @Override
     public void run() {
         try (
-                Socket socket = clientSocket;
-                DataInputStream in = new DataInputStream(socket.getInputStream());
-                DataOutputStream out = new DataOutputStream(socket.getOutputStream())
+            Socket socket = clientSocket;
+            DataInputStream in = new DataInputStream(socket.getInputStream());
+            DataOutputStream out = new DataOutputStream(socket.getOutputStream())
         ) {
             long nonce = attestationService.generateNonce();
             out.writeLong(nonce);
@@ -120,6 +124,66 @@ public class ClientHandler implements Runnable {
                     out.writeUTF("BYE");
                     out.flush();
                     break;
+                }
+
+                if ("STORE_SECTION_KEY".equals(commandLine)) {
+                    String houseName = in.readUTF();
+                    String section = in.readUTF();
+                    String userId = in.readUTF();
+
+                    int keyLength = in.readInt();
+                    byte[] encryptedKey = new byte[keyLength];
+                    in.readFully(encryptedKey);
+
+                    sectionKeyService.storeEncryptedSectionKey(
+                            houseName,
+                            section,
+                            userId,
+                            encryptedKey
+                    );
+
+                    out.writeUTF("OK");
+                    out.flush();
+                    continue;
+                }
+
+                if ("GET_USER_CERT".equals(commandLine)) {
+                    String targetUserId = in.readUTF();
+
+                    Path certPath = Path.of("data", "certs", targetUserId + ".cert");
+
+                    if (!Files.exists(certPath)) {
+                        out.writeUTF("NOUSER");
+                        out.flush();
+                        continue;
+                    }
+
+                    byte[] certBytes = Files.readAllBytes(certPath);
+
+                    out.writeUTF("OK");
+                    out.writeInt(certBytes.length);
+                    out.write(certBytes);
+                    out.flush();
+                    continue;
+                }
+
+                if ("GET_SECTION_KEY".equals(commandLine)) {
+                    String houseName = in.readUTF();
+                    String section = in.readUTF();
+
+                    byte[] encryptedSectionKey = sectionKeyService.getEncryptedSectionKey(houseName, section, authenticatedUserId);
+
+                    if (encryptedSectionKey == null) {
+                        out.writeUTF("SECTION_KEY_NOT_FOUND");
+                        out.flush();
+                        continue;
+                    }
+
+                    out.writeUTF("OK");
+                    out.writeInt(encryptedSectionKey.length);
+                    out.write(encryptedSectionKey);
+                    out.flush();
+                    continue;
                 }
 
                 if ("SECURE_EC_INIT".equals(commandLine)) {
@@ -189,6 +253,16 @@ public class ClientHandler implements Runnable {
 
                     out.writeUTF("OK_SECURE_EC");
                     out.flush();
+                    continue;
+                }
+
+                if (commandLine.toUpperCase().startsWith("RT ")) {
+                    handleSecureRt(authenticatedUserId, commandLine, out);
+                    continue;
+                }
+
+                if (commandLine.toUpperCase().startsWith("RH ")) {
+                    handleSecureRh(authenticatedUserId, commandLine, out);
                     continue;
                 }
 
@@ -313,5 +387,92 @@ public class ClientHandler implements Runnable {
             e.printStackTrace();
             return "NOK";
         }
+    }
+
+    private void handleSecureRt(String authenticatedUserId, String commandLine, DataOutputStream out) throws Exception {
+        String[] tokens = CommandParser.tokenize(commandLine);
+
+        if (tokens.length != 2) {
+            out.writeUTF("NOK");
+            out.flush();
+            return;
+        }
+
+        String houseName = tokens[1];
+
+        SecureReportSevice.SecureRtResult result = secureReportSevice.getSecureRt(authenticatedUserId, houseName);
+
+        if (result.getResponseCode() != ResponseCode.OK) {
+            out.writeUTF(result.getResponseCode().name());
+            out.flush();
+            return;
+        }
+
+        out.writeUTF("OK_SECURE_RT");
+        out.writeUTF(houseName);
+        out.writeInt(result.getEntries().size());
+
+        for (SecureReportSevice.SecureRtEntry entry : result.getEntries()) {
+            out.writeUTF(entry.getDeviceId());
+            out.writeUTF(entry.getSection());
+            out.writeUTF(entry.getTimestamp());
+
+            byte[] encryptedSectionKey = entry.getEncryptedSectionKey();
+            out.writeInt(encryptedSectionKey.length);
+            out.write(encryptedSectionKey);
+
+            out.writeInt(entry.getPayload().getIv().length);
+            out.write(entry.getPayload().getIv());
+
+            out.writeInt(entry.getPayload().getCiphertext().length);
+            out.write(entry.getPayload().getCiphertext());
+        }
+
+        out.flush();
+    }
+
+    private void handleSecureRh(String authenticatedUserId,
+                                String commandLine,
+                                DataOutputStream out) throws Exception {
+        String[] tokens = CommandParser.tokenize(commandLine);
+
+        if (tokens.length != 3) {
+            out.writeUTF("NOK");
+            out.flush();
+            return;
+        }
+
+        String houseName = tokens[1];
+        String deviceId = tokens[2];
+
+        SecureReportSevice.SecureRhResult result = secureReportSevice.getSecureRh(authenticatedUserId, houseName, deviceId);
+
+        if (result.getResponseCode() != ResponseCode.OK) {
+            out.writeUTF(result.getResponseCode().name());
+            out.flush();
+            return;
+        }
+
+        out.writeUTF("OK_SECURE_RH");
+        out.writeUTF(houseName);
+        out.writeUTF(deviceId);
+        out.writeUTF(result.getSection());
+        out.writeInt(result.getEntries().size());
+
+        for (SecureReportSevice.SecureRhEntry entry : result.getEntries()) {
+            out.writeUTF(entry.getTimestamp());
+
+            byte[] encryptedSectionKey = entry.getEncryptedSectionKey();
+            out.writeInt(encryptedSectionKey.length);
+            out.write(encryptedSectionKey);
+
+            out.writeInt(entry.getPayload().getIv().length);
+            out.write(entry.getPayload().getIv());
+
+            out.writeInt(entry.getPayload().getCiphertext().length);
+            out.write(entry.getPayload().getCiphertext());
+        }
+
+        out.flush();
     }
 }

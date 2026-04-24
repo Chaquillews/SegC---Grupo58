@@ -26,6 +26,7 @@ import storage.PermissionRepository;
 import storage.SectionCounterRepository;
 import storage.SectionKeyRepository;
 import storage.UserRepository;
+import service.SecureReportSevice;
 
 public class SpertaServer {
     public static void main(String[] args) {
@@ -99,10 +100,16 @@ public class SpertaServer {
                     new EncryptedDeviceLogRepository();
 
             SecureCommandService secureCommandService = new SecureCommandService(
-                    houseService,
-                    deviceService,
-                    encryptedDeviceStateRepository,
-                    encryptedDeviceLogRepository
+                houseService,
+                deviceService,
+                encryptedDeviceStateRepository,
+                encryptedDeviceLogRepository
+            );
+
+            SecureReportSevice secureReportSevice = new SecureReportSevice(houseService, 
+                sectionKeyService, 
+                encryptedDeviceStateRepository, 
+                encryptedDeviceLogRepository
             );
 
             SSLServerSocket serverSocket = TlsUtils.createServerSocket(
@@ -127,16 +134,15 @@ public class SpertaServer {
                                 permissionService,
                                 reportService,
                                 sectionKeyService,
-                                secureCommandService
+                                secureCommandService,
+                                secureReportSevice
                         )
                 );
                 thread.start();
             }
 
         } catch (Exception e) {
-            if (!(e instanceof IllegalStateException)) {
-                e.printStackTrace();
-            }
+            e.printStackTrace();
         }
     }
 }

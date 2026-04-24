@@ -5,6 +5,8 @@ import java.io.DataOutputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.security.PrivateKey;
 
 import javax.crypto.SecretKey;
@@ -178,6 +180,209 @@ public class ClientConnection {
         out.flush();
 
         return in.readUTF();
+    }
+
+    public String sendEncryptedSectionKey(String houseName, String section, String userId, byte[] encryptedKey) throws IOException {
+        out.writeUTF("STORE_SECTION_KEY");
+        out.writeUTF(houseName);
+        out.writeUTF(section);
+        out.writeUTF(userId);
+
+        out.writeInt(encryptedKey.length);
+        out.write(encryptedKey);
+        out.flush();
+
+        return in.readUTF();
+    }
+
+    public byte[] requestUserCertificate(String targetUserId) throws IOException {
+        out.writeUTF("GET_USER_CERT");
+        out.writeUTF(targetUserId);
+        out.flush();
+
+        String status = in.readUTF();
+
+        if (!"OK".equals(status)) {
+            return null;
+        }
+
+        int certLength = in.readInt();
+        byte[] certBytes = new byte[certLength];
+        in.readFully(certBytes);
+
+        return certBytes;
+    }
+
+    public byte[] requestOwnEncryptedSectionKey(String houseName, String section) throws IOException {
+        out.writeUTF("GET_SECTION_KEY");
+        out.writeUTF(houseName);
+        out.writeUTF(section);
+        out.flush();    
+
+        String status = in.readUTF();
+
+        if (!"OK".equals(status)) {
+            return null;
+        }
+
+        int keyLength = in.readInt();
+        byte[] encryptedKey = new byte[keyLength];
+        in.readFully(encryptedKey);
+
+        return encryptedKey;
+    }
+
+    public String handleSecureRt(String commandLine, String userId) throws Exception {
+        String[] parts = commandLine.trim().split("\\s+");
+
+        if (parts.length != 2) {
+            return "NOK";
+        }
+
+        String houseName = parts[1];
+
+        out.writeUTF(commandLine);
+        out.flush();
+
+        String status = in.readUTF();
+
+        if (!"OK_SECURE_RT".equals(status)) {
+            return status;
+        }
+
+        String confirmedHouse = in.readUTF();
+        int count = in.readInt();
+
+        StringBuilder report = new StringBuilder();
+
+        for (int i = 0; i < count; i++) {
+            String deviceId = in.readUTF();
+            String section = in.readUTF();
+            String timestamp = in.readUTF();
+
+            int keyLength = in.readInt();
+            byte[] encryptedSectionKey = new byte[keyLength];
+            in.readFully(encryptedSectionKey);
+
+            int ivLength = in.readInt();
+            byte[] iv = new byte[ivLength];
+            in.readFully(iv);
+
+            int cipherLength = in.readInt();
+            byte[] ciphertext = new byte[cipherLength];
+            in.readFully(ciphertext);
+
+            PrivateKey privateKey = AsymmetricCryptoUtil.loadPrivateKey(
+                    keystorePath,
+                    keystorePassword,
+                    userId
+            );
+
+            byte[] sectionKeyBytes =
+                    AsymmetricCryptoUtil.decryptWithPrivateKey(encryptedSectionKey, privateKey);
+
+            SecretKey sectionKey =
+                    AsymmetricCryptoUtil.bytesToSecretKey(sectionKeyBytes);
+
+            EncryptedPayload payload = new EncryptedPayload(iv, ciphertext);
+
+            byte[] plaintextBytes = SymmetricCryptoUtil.decrypt(payload, sectionKey);
+            String value = new String(plaintextBytes, StandardCharsets.UTF_8);
+
+            report.append(deviceId)
+                    .append(";")
+                    .append(value)
+                    .append(";")
+                    .append(timestamp)
+                    .append(System.lineSeparator());
+        }
+
+        Files.createDirectories(Path.of("data", "reports"));
+
+        Path reportPath = Path.of(
+                "data",
+                "reports",
+                "RT_" + userId + "_" + confirmedHouse + ".txt"
+        );
+
+        Files.writeString(reportPath, report.toString());
+
+        return "OK";
+    }
+
+    public String handleSecureRh(String commandLine, String userId) throws Exception {
+        String[] parts = commandLine.trim().split("\\s+");
+
+        if (parts.length != 3) {
+            return "NOK";
+        }
+
+        out.writeUTF(commandLine);
+        out.flush();
+
+        String status = in.readUTF();
+
+        if (!"OK_SECURE_RH".equals(status)) {
+            return status;
+        }
+
+        String houseName = in.readUTF();
+        String deviceId = in.readUTF();
+        String section = in.readUTF();
+        int count = in.readInt();
+
+        StringBuilder report = new StringBuilder();
+        report.append("timestamp,value").append(System.lineSeparator());
+
+        for (int i = 0; i < count; i++) {
+            String timestamp = in.readUTF();
+
+            int keyLength = in.readInt();
+            byte[] encryptedSectionKey = new byte[keyLength];
+            in.readFully(encryptedSectionKey);
+
+            int ivLength = in.readInt();
+            byte[] iv = new byte[ivLength];
+            in.readFully(iv);
+
+            int cipherLength = in.readInt();
+            byte[] ciphertext = new byte[cipherLength];
+            in.readFully(ciphertext);
+
+            PrivateKey privateKey = AsymmetricCryptoUtil.loadPrivateKey(
+                    keystorePath,
+                    keystorePassword,
+                    userId
+            );
+
+            byte[] sectionKeyBytes =
+                    AsymmetricCryptoUtil.decryptWithPrivateKey(encryptedSectionKey, privateKey);
+
+            SecretKey sectionKey =
+                    AsymmetricCryptoUtil.bytesToSecretKey(sectionKeyBytes);
+
+            EncryptedPayload payload = new EncryptedPayload(iv, ciphertext);
+
+            byte[] plaintextBytes = SymmetricCryptoUtil.decrypt(payload, sectionKey);
+            String value = new String(plaintextBytes, StandardCharsets.UTF_8);
+
+            report.append(timestamp)
+                    .append(",")
+                    .append(value)
+                    .append(System.lineSeparator());
+        }
+
+        Files.createDirectories(Path.of("data", "reports"));
+
+        Path reportPath = Path.of(
+                "data",
+                "reports",
+                houseName + "_" + deviceId + ".csv"
+        );
+
+        Files.writeString(reportPath, report.toString());
+
+        return "OK";
     }
 
     public void close() {

@@ -3,11 +3,18 @@ package client;
 import java.io.File;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.PrivateKey;
+import java.security.PublicKey;
+import java.security.cert.Certificate;
 import java.util.Scanner;
 
+import javax.crypto.SecretKey;
+
+import common.AsymmetricCryptoUtil;
 import common.CertificateUtils;
 import common.Constants;
 import common.HashUtils;
+import common.SymmetricCryptoUtil;
 
 public class SpertaClient {
     private static void printMenu() {
@@ -19,6 +26,104 @@ public class SpertaClient {
         System.out.println("RT <hm>               # Receber informação sobre o último comando dos dispositivos");
         System.out.println("RH <hm> <d>           # Receber histórico (.csv) do dispositivo <d>");
         System.out.println("EXIT                  # Terminar sessão");
+    }
+
+    private static final String[] DEFAULT_SECTIONS = {"P", "S", "E", "G", "L", "M"};
+
+    private static boolean initializeOwnerSectionKeys(ClientConnection connection, String houseName, String userId, String keystorePath, String keystorePassword) {
+        try {
+            Certificate certificate = CertificateUtils.loadCertificate(
+                    keystorePath,
+                    keystorePassword,
+                    userId
+            );
+
+            PublicKey ownerPublicKey = AsymmetricCryptoUtil.loadPublicKeyFromCertificate(certificate);
+
+            for (String section : DEFAULT_SECTIONS) {
+                SecretKey sectionKey = SymmetricCryptoUtil.generateAesKey();
+                byte[] sectionKeyBytes = AsymmetricCryptoUtil.secretKeyToBytes(sectionKey);
+
+                byte[] encryptedSectionKey =
+                        AsymmetricCryptoUtil.encryptWithPublicKey(sectionKeyBytes, ownerPublicKey);
+
+                String response = connection.sendEncryptedSectionKey(
+                        houseName,
+                        section,
+                        userId,
+                        encryptedSectionKey
+                );
+
+                if (!"OK".equals(response)) {
+                    System.out.println("Erro ao guardar chave da secção " + section + ": " + response);
+                    return false;
+                }
+            }
+
+            return true;
+
+        } catch (Exception e) {
+            System.out.println("Erro ao inicializar chaves da casa: " + e.getMessage());
+            return false;
+        }
+    }
+
+    private static boolean shareSectionKeyWithUser(ClientConnection connection, String houseName, String section, String ownerUserId, String targetUserId, String keystorePath, String keystorePassword) {
+        try {
+            byte[] targetCertBytes = connection.requestUserCertificate(targetUserId);
+
+            if (targetCertBytes == null) {
+                System.out.println("Não foi possível obter certificado de " + targetUserId);
+                return false;
+            }
+
+            Certificate targetCertificate =
+                    CertificateUtils.loadCertificateFromByte(targetCertBytes);
+
+            PublicKey targetPublicKey =
+                    AsymmetricCryptoUtil.loadPublicKeyFromCertificate(targetCertificate);
+
+            byte[] encryptedOwnerSectionKey =
+                    connection.requestOwnEncryptedSectionKey(houseName, section);
+
+            if (encryptedOwnerSectionKey == null) {
+                System.out.println("Chave da secção não encontrada para o owner.");
+                return false;
+            }
+
+            PrivateKey ownerPrivateKey = AsymmetricCryptoUtil.loadPrivateKey(
+                    keystorePath,
+                    keystorePassword,
+                    ownerUserId
+            );
+
+            byte[] sectionKeyBytes = AsymmetricCryptoUtil.decryptWithPrivateKey(
+                    encryptedOwnerSectionKey,
+                    ownerPrivateKey
+            );
+
+            SecretKey sectionKey =
+                    AsymmetricCryptoUtil.bytesToSecretKey(sectionKeyBytes);
+
+            byte[] encryptedKeyForTargetUser =
+                    AsymmetricCryptoUtil.encryptWithPublicKey(
+                            AsymmetricCryptoUtil.secretKeyToBytes(sectionKey),
+                            targetPublicKey
+                    );
+
+            String response = connection.sendEncryptedSectionKey(
+                    houseName,
+                    section,
+                    targetUserId,
+                    encryptedKeyForTargetUser
+            );
+
+            return "OK".equals(response);
+
+        } catch (Exception e) {
+            System.out.println("Erro ao partilhar chave da secção: " + e.getMessage());
+            return false;
+        }
     }
 
     public static void main(String[] args) {
@@ -128,10 +233,51 @@ public class SpertaClient {
 
                 if (upper.startsWith("EC ")) {
                     response = connection.handleSecureEc(commandLine, userId);
-                } else if (upper.startsWith("RT ") || upper.startsWith("RH ")) {
-                    response = connection.sendFileCommand(commandLine, Constants.REPORTS_DIR);
+                } else if (upper.startsWith("RT ")) {
+                    response = connection.handleSecureRt(commandLine, userId)   ;
+                } else if (upper.startsWith("RH ")) {
+                    response = connection.handleSecureRh(commandLine, userId);
                 } else {
                     response = connection.sendCommand(commandLine);
+
+                    if (upper.startsWith("CREATE ") && "OK".equals(response)) {
+                        String[] parts = commandLine.split("\\s+");
+                        String houseName = parts[1];
+
+                        boolean initialized = initializeOwnerSectionKeys(connection, 
+                            houseName, 
+                            userId, 
+                            keystorePath, 
+                            keystorePassword
+                        );
+
+                        if (!initialized) {
+                            response = "NOK";
+                        }
+                    }
+
+                    if (upper.startsWith("ADD ") && "OK".equals(response)) {
+                        String[] parts = commandLine.split("\\s+");
+
+                        if (parts.length == 4) {
+                            String targetUserId = parts[1];
+                            String houseName = parts[2];
+                            String section = parts[3];
+
+                            boolean shared = shareSectionKeyWithUser(connection, 
+                                houseName, 
+                                section, 
+                                userId, 
+                                targetUserId, 
+                                keystorePath, 
+                                keystorePassword
+                            );
+
+                            if (!shared) {
+                                response = "NOK";
+                            }
+                        }
+                    }
                 }
 
                 System.out.println(response);

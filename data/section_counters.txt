@@ -1,5 +1,5 @@
-Casa1;M;1
-Casa1;P;1
+Casa1;M;2
+Casa1;P;2
 Casa1;S;1
 Casa1;E;1
 Casa1;G;1
